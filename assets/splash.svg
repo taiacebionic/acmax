@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2732" height="2732" viewBox="0 0 2732 2732">
+  <defs>
+    <linearGradient id="splashBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d4038"/>
+      <stop offset="65%" stop-color="#176c59"/>
+      <stop offset="100%" stop-color="#31816a"/>
+    </linearGradient>
+  </defs>
+  <rect width="2732" height="2732" fill="url(#splashBg)"/>
+  <circle cx="1366" cy="1266" r="320" fill="none" stroke="#fde68a" stroke-opacity="0.28" stroke-width="10"/>
+  <path d="M1366 1026c-124 0-224 100-224 224s100 224 224 224c66 0 126-29 167-74-23 9-49 14-76 14-111 0-201-90-201-201 0-83 50-154 121-184-3-2-7-3-11-3z" fill="#fde68a"/>
+  <circle cx="1478" cy="1134" r="24" fill="#fde68a"/>
+  <path d="M1230 1404h272M1270 1450h192" stroke="#a7f3d0" stroke-width="20" stroke-linecap="round"/>
+  <text x="1366" y="1690" text-anchor="middle" fill="#ffffff" font-family="Georgia, serif" font-size="88" font-weight="bold" letter-spacing="6">AIRCOND AZAN</text>
+  <text x="1366" y="1770" text-anchor="middle" fill="#a7f3d0" font-family="sans-serif" font-size="36" font-weight="600" letter-spacing="8">HPEM SMART PRAYER SYSTEM</text>
+</svg>

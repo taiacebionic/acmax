@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Aircond Azan</string>
+    <string name="title_activity_main">Aircond Azan</string>
+    <string name="package_name">com.hpem.aircondazan</string>
+    <string name="custom_url_scheme">com.hpem.aircondazan</string>
+</resources>

@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+:root {
+	--ink: #17252a;
+	--ink-soft: #506166;
+	--jade: #176c59;
+	--jade-dark: #0d4038;
+	--saffron: #d89b3d;
+	--paper: #f4f1e9;
+}
+
+* {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+	min-width: 320px;
+	min-height: 100svh;
+	background: var(--paper);
+	color: var(--ink);
+	font-family: "Avenir Next", "Gill Sans", "Trebuchet MS", sans-serif;
+	-webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select {
+	font: inherit;
+}
+
+button {
+	-webkit-tap-highlight-color: transparent;
+	touch-action: manipulation;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+	outline: 2px solid var(--saffron);
+	outline-offset: 2px;
+}
+
+.app-shell {
+	background:
+		linear-gradient(135deg, rgba(23, 108, 89, 0.06) 25%, transparent 25%) 0 0 / 18px 18px,
+		var(--paper);
+}
+
+.landing-shell {
+	background:
+		linear-gradient(135deg, rgba(216, 155, 61, 0.12) 25%, transparent 25%) 0 0 / 24px 24px,
+		var(--jade-dark);
+}
+
+.display-serif {
+	font-family: Georgia, "Times New Roman", serif;
+	letter-spacing: -0.03em;
+}
