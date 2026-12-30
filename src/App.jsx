@@ -50,6 +50,11 @@ import {
   scanAllDevices,
   startContinuousDiscovery
 } from './services/deviceDiscovery';
+import {
+  extractDeviceIdFromInput,
+  onCloudDeviceStatus,
+  sendCloudCommand
+} from './services/cloudMqtt';
 
 // =================================================================
 // 1. DATA 60 ZON RASMI JAKIM (MALAYSIA)
@@ -533,6 +538,49 @@ export default function App() {
     return cleanHostInput(rawIp);
   };
 
+  const getActiveCloudId = () => {
+    return (
+      extractDeviceIdFromInput(activeDevice?.id) ||
+      extractDeviceIdFromInput(activeDevice?.host) ||
+      extractDeviceIdFromInput(manualIp)
+    );
+  };
+
+  const applyLiveStatusData = (data, devMeta = null) => {
+    if (!data) return;
+    setEspStats({
+      status: 'Online',
+      rssi: data.rssi ?? -55,
+      freeHeap: data.freeHeap ?? 0,
+      totalHeap: data.totalHeap ?? 0,
+      littlefsUsed: data.littlefsUsed ?? 0,
+      littlefsTotal: data.littlefsTotal ?? 0,
+      littlefsFree: data.littlefsFree ?? Math.max(0, (data.littlefsTotal ?? 0) - (data.littlefsUsed ?? 0)),
+      rtc: data.rtc ?? 'Unknown',
+      hardware: data.hardware ?? 'AC_AZAN_V2',
+      mdns: data.mdns ?? devMeta?.host ?? '',
+      audioFiles: Array.isArray(data.audioFiles) ? data.audioFiles : []
+    });
+
+    if (data.displayMode !== undefined) setDisplayMode(data.displayMode);
+    if (data.preMinutes !== undefined) setDisplayPreMinutes(data.preMinutes);
+    if (data.isDisplayActive !== undefined) setIsDisplayHardwareActive(data.isDisplayActive);
+    if (data.showImsak !== undefined) {
+      const val = Boolean(data.showImsak);
+      setShowImsak(val);
+      localStorage.setItem('hpem_show_imsak', val ? '1' : '0');
+    }
+    if (data.showSyuruk !== undefined) {
+      const val = Boolean(data.showSyuruk);
+      setShowSyuruk(val);
+      localStorage.setItem('hpem_show_syuruk', val ? '1' : '0');
+    }
+    if (data.volume !== undefined && !hasSyncedInitialVolume) {
+      setVolume(Math.max(0, Math.min(100, Number(data.volume))));
+      setHasSyncedInitialVolume(true);
+    }
+  };
+
   const handleIpChange = (newIp) => {
     setManualIp(newIp);
     localStorage.setItem('hpem_target_ip', newIp);
@@ -543,36 +591,41 @@ export default function App() {
     handleIpChange(clean);
     if (!clean) return false;
 
-    const probe = await probeDeviceStatus({ ip: clean, host: clean }, 3000);
+    const parsedId = extractDeviceIdFromInput(clean);
+    const probe = await probeDeviceStatus(
+      parsedId ? { id: parsedId, host: `ac-azan-${parsedId.toLowerCase()}.local` } : { ip: clean, host: clean },
+      3200
+    );
     if (probe.ok && probe.device) {
       setDevices((prev) => mergeDiscoveredDevice(prev, probe.device));
       setActiveDeviceId(probe.device.id);
+      if (probe.data) applyLiveStatusData(probe.data, probe.device);
       setSyncStatus({
         type: 'success',
         msg: pickLang(
-          `Berjaya disambung ke ${probe.device.name} (${probe.device.id}) di ${probe.device.ip}`,
-          `Connected to ${probe.device.name} (${probe.device.id}) at ${probe.device.ip}`,
-          `Berhasil terhubung ke ${probe.device.name} (${probe.device.id}) di ${probe.device.ip}`
+          `Berjaya disambung ke ${probe.device.name} (${probe.device.id}) melalui Cloud MQTTS`,
+          `Connected to ${probe.device.name} (${probe.device.id}) via Cloud MQTTS`,
+          `Berhasil terhubung ke ${probe.device.name} (${probe.device.id}) via Cloud MQTTS`
         )
       });
       return true;
     }
 
-    const fallbackId = `MANUAL_${clean.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || 'IP'}`;
+    const fallbackId = parsedId || `MANUAL_${clean.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || 'IP'}`;
     setDevices((prev) => mergeDiscoveredDevice(prev, {
       id: fallbackId,
-      name: `Aircond Azan (${clean})`,
-      ip: clean,
-      host: clean,
+      name: parsedId ? `Aircond Azan ${parsedId}` : `Aircond Azan (${clean})`,
+      ip: parsedId ? '' : clean,
+      host: parsedId ? `ac-azan-${parsedId.toLowerCase()}.local` : clean,
       online: false
     }));
     setActiveDeviceId(fallbackId);
     setSyncStatus({
       type: 'error',
       msg: pickLang(
-        `Alamat ${clean} disimpan, namun ESP32 belum membalas.`,
+        `Unit ${clean} disimpan, namun ESP32 belum membalas.`,
         `Saved ${clean}, but ESP32 did not respond yet.`,
-        `Alamat ${clean} disimpan, namun ESP32 belum merespons.`
+        `Unit ${clean} disimpan, namun ESP32 belum merespons.`
       )
     });
     return false;
@@ -696,53 +749,40 @@ export default function App() {
     };
   }, []);
 
-  // Semakan Status ESP32 aktif & auto-kemas kini DHCP IP melalui deviceId/mDNS
+  // Langgan status masa nyata Cloud MQTTS (acazan/+/status) — kemas kini UI serta-merta
+  useEffect(() => {
+    const unsub = onCloudDeviceStatus((dev, data) => {
+      setDevices((prev) => mergeDiscoveredDevice(prev, dev));
+      const targetId = activeDevice?.id || activeDeviceId;
+      if (!targetId && dev.online) {
+        setActiveDeviceId(dev.id);
+      }
+      if (!targetId || dev.id === targetId) {
+        if (dev.online && data) {
+          applyLiveStatusData(data, dev);
+        } else if (!dev.online) {
+          setEspStats((prev) => ({ ...prev, status: 'Offline' }));
+        }
+      }
+    });
+    return () => unsub();
+  }, [activeDevice?.id, activeDeviceId, hasSyncedInitialVolume]);
+
+  // Semakan Status ESP32 aktif melalui Cloud MQTTS (getStatus)
   useEffect(() => {
     const checkStatus = async () => {
-      const targetDevice = activeDevice || (manualIp ? { id: 'MANUAL', ip: manualIp, host: manualIp } : null);
+      const targetDevice = activeDevice || (manualIp ? { id: extractDeviceIdFromInput(manualIp) || 'MANUAL', ip: manualIp, host: manualIp } : null);
       if (!targetDevice) {
         setEspStats((prev) => ({ ...prev, status: 'Offline' }));
         return;
       }
 
-      const probe = await probeDeviceStatus(targetDevice, 3000);
+      const probe = await probeDeviceStatus(targetDevice, 3200);
       if (probe.ok && probe.data) {
-        const data = probe.data;
-        setEspStats({
-          status: 'Online',
-          rssi: data.rssi ?? -55,
-          freeHeap: data.freeHeap ?? 0,
-          totalHeap: data.totalHeap ?? 0,
-          littlefsUsed: data.littlefsUsed ?? 0,
-          littlefsTotal: data.littlefsTotal ?? 0,
-          littlefsFree: data.littlefsFree ?? Math.max(0, (data.littlefsTotal ?? 0) - (data.littlefsUsed ?? 0)),
-          rtc: data.rtc ?? 'Unknown',
-          hardware: data.hardware ?? 'AC_AZAN_V2',
-          mdns: data.mdns ?? probe.device.host,
-          audioFiles: Array.isArray(data.audioFiles) ? data.audioFiles : []
-        });
-
+        applyLiveStatusData(probe.data, probe.device);
         setDevices((prev) => mergeDiscoveredDevice(prev, probe.device));
         if (!activeDeviceId && probe.device?.id) {
           setActiveDeviceId(probe.device.id);
-        }
-
-        if (data.displayMode !== undefined) setDisplayMode(data.displayMode);
-        if (data.preMinutes !== undefined) setDisplayPreMinutes(data.preMinutes);
-        if (data.isDisplayActive !== undefined) setIsDisplayHardwareActive(data.isDisplayActive);
-        if (data.showImsak !== undefined) {
-          const val = Boolean(data.showImsak);
-          setShowImsak(val);
-          localStorage.setItem('hpem_show_imsak', val ? '1' : '0');
-        }
-        if (data.showSyuruk !== undefined) {
-          const val = Boolean(data.showSyuruk);
-          setShowSyuruk(val);
-          localStorage.setItem('hpem_show_syuruk', val ? '1' : '0');
-        }
-        if (data.volume !== undefined && !hasSyncedInitialVolume) {
-          setVolume(Math.max(0, Math.min(100, Number(data.volume))));
-          setHasSyncedInitialVolume(true);
         }
       } else {
         setEspStats((prev) => ({ ...prev, status: 'Offline' }));
@@ -754,7 +794,7 @@ export default function App() {
       }
     };
     checkStatus();
-    const interval = setInterval(checkStatus, 5000);
+    const interval = setInterval(checkStatus, 15000);
     return () => clearInterval(interval);
   }, [activeDevice?.id, activeDevice?.ip, activeDevice?.host, manualIp, hasSyncedInitialVolume]);
 
@@ -782,10 +822,16 @@ export default function App() {
           const sMaghrib = t.maghrib ? t.maghrib.substring(0, 5) : '19:19';
           const sIsyak = t.isha ? t.isha.substring(0, 5) : '20:28';
 
-          const cleanIp = getCleanEspHost();
-          if (cleanIp) {
-            fetch(`http://${cleanIp}/setTodayDirect?subuh=${sSubuh}&zohor=${sZohor}&asar=${sAsar}&maghrib=${sMaghrib}&isyak=${sIsyak}`)
-              .catch(() => {});
+          const cloudId = getActiveCloudId();
+          if (cloudId) {
+            sendCloudCommand(cloudId, {
+              cmd: 'setTodayDirect',
+              subuh: sSubuh,
+              zohor: sZohor,
+              asar: sAsar,
+              maghrib: sMaghrib,
+              isyak: sIsyak
+            }).catch(() => {});
           }
         }
 
@@ -874,10 +920,16 @@ export default function App() {
 
           if (foundToday) {
             setPrayerTimes(foundToday);
-            const cleanIp = getCleanEspHost();
-            if (cleanIp) {
-              fetch(`http://${cleanIp}/setTodayDirect?subuh=${foundToday.fajr}&zohor=${foundToday.dhuhr}&asar=${foundToday.asr}&maghrib=${foundToday.maghrib}&isyak=${foundToday.isha}`)
-                .catch(() => {});
+            const cloudId = getActiveCloudId();
+            if (cloudId) {
+              sendCloudCommand(cloudId, {
+                cmd: 'setTodayDirect',
+                subuh: foundToday.fajr,
+                zohor: foundToday.dhuhr,
+                asar: foundToday.asr,
+                maghrib: foundToday.maghrib,
+                isyak: foundToday.isha
+              }).catch(() => {});
             }
           }
         }
@@ -920,10 +972,16 @@ export default function App() {
 
           if (foundToday) {
             setPrayerTimes(foundToday);
-            const cleanIp = getCleanEspHost();
-            if (cleanIp) {
-              fetch(`http://${cleanIp}/setTodayDirect?subuh=${foundToday.fajr}&zohor=${foundToday.dhuhr}&asar=${foundToday.asr}&maghrib=${foundToday.maghrib}&isyak=${foundToday.isha}`)
-                .catch(() => {});
+            const cloudId = getActiveCloudId();
+            if (cloudId) {
+              sendCloudCommand(cloudId, {
+                cmd: 'setTodayDirect',
+                subuh: foundToday.fajr,
+                zohor: foundToday.dhuhr,
+                asar: foundToday.asr,
+                maghrib: foundToday.maghrib,
+                isyak: foundToday.isha
+              }).catch(() => {});
             }
           }
         }
@@ -979,92 +1037,61 @@ export default function App() {
   };
 
   const handleUpdateLocationDirect = async (target) => {
-    const cleanIp = getCleanEspHost();
-    if (!cleanIp) return;
-    const url = `http://${cleanIp}/updateLocation?zone=${target.zoneIdx}&subzone=${target.code}&lat=${target.lat}&lon=${target.lng}`;
+    const cloudId = getActiveCloudId();
+    if (!cloudId) return;
     try {
-      await fetch(url);
-      setSyncStatus({ 
-        type: 'success', 
+      await sendCloudCommand(cloudId, {
+        cmd: 'updateLocation',
+        zone: target.zoneIdx,
+        subzone: target.code,
+        lat: target.lat,
+        lon: target.lng
+      });
+      setSyncStatus({
+        type: 'success',
         msg: statusMessages.locationSent(target)
       });
-    } catch {
-      const beacon = new Image();
-      beacon.src = url + `&t=${Date.now()}`;
-      setSyncStatus({ 
-        type: 'success', 
-        msg: pickLang(
-          `Lokasi Aktif: [${target.code}] dihantar ke ESP32!`,
-          `Active location: [${target.code}] sent to ESP32!`,
-          `Lokasi Aktif: [${target.code}] dikirim ke ESP32!`
-        )
-      });
+    } catch (err) {
+      setSyncStatus({ type: 'error', msg: statusMessages.syncError(err.message) });
     }
   };
 
   const handleSyncLittleFS = async (syncAll = false) => {
     setIsSyncing(true);
-    setSyncProgress(20);
+    setSyncProgress(25);
     setSyncStatus(null);
     try {
-      const formattedZoneData = {};
-      
-      yearlyPrayerData.forEach(item => {
-        if (item.dateKey) {
-          formattedZoneData[item.dateKey] = [
-            item.fajr,
-            item.dhuhr,
-            item.asr,
-            item.maghrib,
-            item.isha
-          ];
-        }
-      });
+      const sSubuh = prayerTimes?.fajr ? prayerTimes.fajr.substring(0, 5) : '05:50';
+      const sZohor = prayerTimes?.dhuhr ? prayerTimes.dhuhr.substring(0, 5) : '13:15';
+      const sAsar = prayerTimes?.asr ? prayerTimes.asr.substring(0, 5) : '16:24';
+      const sMaghrib = prayerTimes?.maghrib ? prayerTimes.maghrib.substring(0, 5) : '19:19';
+      const sIsyak = prayerTimes?.isha ? prayerTimes.isha.substring(0, 5) : '20:28';
 
-      const today = new Date();
-      const todayKey = `${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-      
-      if (prayerTimes && !formattedZoneData[todayKey]) {
-        formattedZoneData[todayKey] = [
-          prayerTimes.fajr ? prayerTimes.fajr.substring(0, 5) : '05:50',
-          prayerTimes.dhuhr ? prayerTimes.dhuhr.substring(0, 5) : '13:15',
-          prayerTimes.asr ? prayerTimes.asr.substring(0, 5) : '16:24',
-          prayerTimes.maghrib ? prayerTimes.maghrib.substring(0, 5) : '19:19',
-          prayerTimes.isha ? prayerTimes.isha.substring(0, 5) : '20:28'
-        ];
-      }
-
-      setSyncProgress(55);
-
-      const fullDatabasePayload = {
-        [selectedZone]: formattedZoneData
-      };
-      const payloadJson = JSON.stringify(fullDatabasePayload);
-
-      const uploadToHost = async (targetHost) => {
-        const blob = new Blob([payloadJson], { type: 'application/json' });
-        const formData = new FormData();
-        formData.append('file', blob, 'prayers_db.json');
-
-        // Kemas kini zon lokasi + jadual 365 hari serentak pada unit sasaran
-        await fetch(
-          `http://${targetHost}/updateLocation?zone=${activeZoneObj.zoneIdx}&subzone=${activeZoneObj.code}&lat=${activeZoneObj.lat}&lon=${activeZoneObj.lng}`
-        ).catch(() => {});
-
-        const res = await fetch(`http://${targetHost}/uploadYearlyPrayer?activeZone=${selectedZone}`, {
-          method: 'POST',
-          body: formData
+      const syncUnitCloud = async (devId) => {
+        await sendCloudCommand(devId, {
+          cmd: 'updateLocation',
+          zone: activeZoneObj.zoneIdx,
+          subzone: activeZoneObj.code,
+          lat: activeZoneObj.lat,
+          lon: activeZoneObj.lng
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await sendCloudCommand(devId, {
+          cmd: 'setTodayDirect',
+          subuh: sSubuh,
+          zohor: sZohor,
+          asar: sAsar,
+          maghrib: sMaghrib,
+          isyak: sIsyak
+        });
         return true;
       };
 
-      setSyncProgress(80);
+      setSyncProgress(65);
 
       if (syncAll && devices.length > 0) {
         const targets = devices
-          .map((d) => ({ dev: d, host: getDeviceAddress(d) }))
-          .filter((x) => !!x.host);
+          .map((d) => extractDeviceIdFromInput(d.id || d.host))
+          .filter(Boolean);
 
         if (targets.length === 0) {
           throw new Error(pickLang(
@@ -1074,7 +1101,7 @@ export default function App() {
           ));
         }
 
-        const results = await Promise.allSettled(targets.map((t) => uploadToHost(t.host)));
+        const results = await Promise.allSettled(targets.map((id) => syncUnitCloud(id)));
         const successCount = results.filter((r) => r.status === 'fulfilled').length;
         setSyncProgress(100);
 
@@ -1082,33 +1109,33 @@ export default function App() {
           setSyncStatus({
             type: 'success',
             msg: pickLang(
-              `Berjaya segerakkan takwim ${Object.keys(formattedZoneData).length} hari ke ${successCount}/${targets.length} unit Aircond Azan!`,
-              `Synced ${Object.keys(formattedZoneData).length}-day schedule to ${successCount}/${targets.length} Aircond Azan units!`,
-              `Berhasil menyinkronkan jadwal ${Object.keys(formattedZoneData).length} hari ke ${successCount}/${targets.length} unit Aircond Azan!`
+              `Berjaya segerakkan zon [${selectedZone}] & waktu solat hari ini ke ${successCount}/${targets.length} unit melalui Cloud MQTTS!`,
+              `Synced zone [${selectedZone}] & today's prayer times to ${successCount}/${targets.length} unit(s) via Cloud MQTTS!`,
+              `Berhasil menyinkronkan zona [${selectedZone}] & jadwal hari ini ke ${successCount}/${targets.length} unit via Cloud MQTTS!`
             )
           });
         } else {
-          throw new Error(pickLang(
-            'Semua unit gagal membalas.',
-            'All units failed to respond.',
-            'Semua unit gagal merespons.'
-          ));
+          throw new Error(pickLang('Semua unit gagal membalas.', 'All units failed to respond.', 'Semua unit gagal merespons.'));
         }
       } else {
-        const cleanIp = getCleanEspHost();
-        if (!cleanIp) {
+        const cloudId = getActiveCloudId();
+        if (!cloudId) {
           throw new Error(pickLang(
             'Tiada unit Aircond Azan disambung. Sila imbas peranti dahulu.',
             'No Aircond Azan unit connected. Please scan devices first.',
             'Tidak ada unit Aircond Azan terhubung. Silakan pindai perangkat dahulu.'
           ));
         }
-        await uploadToHost(cleanIp);
+        await syncUnitCloud(cloudId);
         setSyncProgress(100);
-        const unitSuffix = activeDevice?.name ? ` (${activeDevice.name})` : '';
+        const unitSuffix = activeDevice?.name ? ` (${activeDevice.name})` : ` (${cloudId})`;
         setSyncStatus({
           type: 'success',
-          msg: `${statusMessages.yearlySaved(Object.keys(formattedZoneData).length)}${unitSuffix}`
+          msg: pickLang(
+            `Berjaya segerakkan zon [${selectedZone}] & waktu solat hari ini melalui Cloud MQTTS!${unitSuffix}`,
+            `Successfully synced zone [${selectedZone}] & today's prayer times via Cloud MQTTS!${unitSuffix}`,
+            `Berhasil menyinkronkan zona [${selectedZone}] & jadwal hari ini via Cloud MQTTS!${unitSuffix}`
+          )
         });
       }
     } catch (err) {
@@ -1118,10 +1145,10 @@ export default function App() {
     }
   };
 
-  // --- FUNGSI AUDIO TRIGGER & PENGURUSAN STORAN FLASH (LITTLEFS) ---
+  // --- FUNGSI AUDIO TRIGGER (CLOUD MQTTS) ---
   const handleAudioTrigger = async (trackId) => {
-    const cleanIp = getCleanEspHost();
-    if (!cleanIp) {
+    const cloudId = getActiveCloudId();
+    if (!cloudId) {
       setSyncStatus({
         type: 'error',
         msg: pickLang(
@@ -1133,35 +1160,29 @@ export default function App() {
       return;
     }
     const safeVol = Math.max(0, Math.min(100, Number(volume)));
-    const targetUrl = `http://${cleanIp}/setAzan?style=${trackId}&volume=${safeVol}`;
     try {
-      await fetch(targetUrl, { method: 'GET' });
-      setSyncStatus({ 
-        type: 'success', 
+      await sendCloudCommand(cloudId, { cmd: 'setAzan', style: trackId, volume: safeVol });
+      setSyncStatus({
+        type: 'success',
         msg: statusMessages.audioTrack(trackId)
       });
-    } catch {
-      const beacon = new Image();
-      beacon.src = targetUrl + `&t=${Date.now()}`;
-      setSyncStatus({ 
-        type: 'success', 
-        msg: pickLang('Arahan audio dihantar!', 'Audio command sent!', 'Perintah audio dikirim!')
-      });
+    } catch (err) {
+      setSyncStatus({ type: 'error', msg: statusMessages.syncError(err.message) });
     }
   };
 
   const handleVolumeCommit = async (newVol) => {
-    const cleanIp = getCleanEspHost();
-    if (!cleanIp) return;
+    const cloudId = getActiveCloudId();
+    if (!cloudId) return;
     const safeVol = Math.max(0, Math.min(100, Number(newVol)));
     try {
-      await fetch(`http://${cleanIp}/setAzan?volume=${safeVol}`, { method: 'GET' });
+      await sendCloudCommand(cloudId, { cmd: 'setAzan', volume: safeVol });
     } catch {
-      // Abaikan jika ESP32 offline
+      // Abaikan jika broker/unit belum bersambung
     }
   };
 
-  // --- FUNGSI TOGOL IMSAK & SYURUK (APP + ESP32 /setPrayerOptions) ---
+  // --- FUNGSI TOGOL IMSAK & SYURUK (CLOUD MQTTS) ---
   const handleTogglePrayerOption = async (optionKey, nextVal) => {
     const nextImsak = optionKey === 'imsak' ? nextVal : showImsak;
     const nextSyuruk = optionKey === 'syuruk' ? nextVal : showSyuruk;
@@ -1176,8 +1197,8 @@ export default function App() {
       : pickLang('Syuruk', 'Sunrise', 'Syuruq / Terbit');
     const stateLabel = nextVal ? 'ON' : 'OFF';
 
-    const cleanIp = getCleanEspHost();
-    if (!cleanIp) {
+    const cloudId = getActiveCloudId();
+    if (!cloudId) {
       setSyncStatus({
         type: 'success',
         msg: pickLang(
@@ -1189,9 +1210,12 @@ export default function App() {
       return;
     }
 
-    const targetUrl = `http://${cleanIp}/setPrayerOptions?imsak=${nextImsak ? 1 : 0}&syuruk=${nextSyuruk ? 1 : 0}`;
     try {
-      await fetch(targetUrl, { method: 'GET', cache: 'no-cache' });
+      await sendCloudCommand(cloudId, {
+        cmd: 'setPrayerOptions',
+        imsak: nextImsak,
+        syuruk: nextSyuruk
+      });
       setSyncStatus({
         type: 'success',
         msg: pickLang(
@@ -1200,28 +1224,19 @@ export default function App() {
           `Pengaturan ${label} (${stateLabel}) berhasil disimpan ke ESP32!`
         )
       });
-    } catch {
-      const beacon = new Image();
-      beacon.src = targetUrl + `&t=${Date.now()}`;
-      setSyncStatus({
-        type: 'success',
-        msg: pickLang(
-          `Tetapan ${label} (${stateLabel}) dihantar ke ESP32!`,
-          `${label} (${stateLabel}) setting sent to ESP32!`,
-          `Pengaturan ${label} (${stateLabel}) dikirim ke ESP32!`
-        )
-      });
+    } catch (err) {
+      setSyncStatus({ type: 'error', msg: statusMessages.syncError(err.message) });
     }
   };
 
-  // --- FUNGSI KAWALAN MOD PAPARAN ---
+  // --- FUNGSI KAWALAN MOD PAPARAN (CLOUD MQTTS) ---
   const applyDisplayModeDirect = async (modeVal, preMinVal) => {
     setDisplayMode(modeVal);
     if (preMinVal !== undefined) setDisplayPreMinutes(preMinVal);
     const usePre = preMinVal !== undefined ? preMinVal : displayPreMinutes;
 
-    const cleanIp = getCleanEspHost();
-    if (!cleanIp) {
+    const cloudId = getActiveCloudId();
+    if (!cloudId) {
       setSyncStatus({
         type: 'error',
         msg: pickLang(
@@ -1232,47 +1247,36 @@ export default function App() {
       });
       return;
     }
-    const targetUrl = `http://${cleanIp}/setDisplayConfig?mode=${modeVal}&pre=${usePre}`;
 
     try {
-      await fetch(targetUrl, { 
-        method: 'GET',
-        cache: 'no-cache'
+      await sendCloudCommand(cloudId, {
+        cmd: 'setDisplayConfig',
+        mode: modeVal,
+        pre: usePre
       });
-
-      setSyncStatus({ 
-        type: 'success', 
+      setSyncStatus({
+        type: 'success',
         msg: statusMessages.displaySet(modeVal, usePre)
       });
-    } catch {
-      const beacon = new Image();
-      beacon.src = targetUrl + `&t=${Date.now()}`;
-
-      setSyncStatus({ 
-        type: 'success', 
-        msg: pickLang(
-          `Arahan mod paparan (${modeVal === 0 ? 'OFF' : modeVal === 1 ? 'ON' : 'Pintar'}) dihantar!`,
-          `Display mode command (${modeVal === 0 ? 'OFF' : modeVal === 1 ? 'ON' : 'Smart'}) sent!`,
-          `Perintah mode tampilan (${modeVal === 0 ? 'OFF' : modeVal === 1 ? 'ON' : 'Pintar'}) dikirim!`
-        )
-      });
+    } catch (err) {
+      setSyncStatus({ type: 'error', msg: statusMessages.syncError(err.message) });
     }
   };
 
   const handleSaveHardwareConfig = async () => {
-    const cleanIp = getCleanEspHost();
-    if (!cleanIp) return;
-    const url = `http://${cleanIp}/updateLocation?zone=${activeZoneObj.zoneIdx}&subzone=${activeZoneObj.code}&lat=${activeZoneObj.lat}&lon=${activeZoneObj.lng}`;
+    const cloudId = getActiveCloudId();
+    if (!cloudId) return;
     try {
-      await fetch(url);
-      setSyncStatus({ type: 'success', msg: statusMessages.hardwareSaved });
-    } catch {
-      const beacon = new Image();
-      beacon.src = url + `&t=${Date.now()}`;
-      setSyncStatus({
-        type: 'success',
-        msg: pickLang('Tetapan dihantar ke ESP32!', 'Settings sent to ESP32!', 'Pengaturan dikirim ke ESP32!')
+      await sendCloudCommand(cloudId, {
+        cmd: 'updateLocation',
+        zone: activeZoneObj.zoneIdx,
+        subzone: activeZoneObj.code,
+        lat: activeZoneObj.lat,
+        lon: activeZoneObj.lng
       });
+      setSyncStatus({ type: 'success', msg: statusMessages.hardwareSaved });
+    } catch (err) {
+      setSyncStatus({ type: 'error', msg: statusMessages.syncError(err.message) });
     }
   };
 

@@ -321,7 +321,7 @@ export default function SettingsPage({
                   setDraftManualIp(e.target.value);
                   handleIpChange(e.target.value);
                 }}
-                placeholder="192.168.1.200 / ac-azan-a1b2.local"
+                placeholder="2BD4 / ac-azan-2bd4.local"
                 className="flex-1 bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-800 focus:outline-none focus:border-emerald-500"
               />
               <button
